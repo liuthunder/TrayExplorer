@@ -15,6 +15,11 @@ target_compile_definitions(TrayExplorer PRIVATE
     NOMINMAX
 )
 
+if(MSVC)
+    # 源码统一使用 UTF-8 编码（含中文注释），避免按系统代码页解析导致乱码。
+    target_compile_options(TrayExplorer PRIVATE /utf-8)
+endif()
+
 target_link_libraries(TrayExplorer PRIVATE
     user32
     gdi32

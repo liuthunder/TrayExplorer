@@ -17,6 +17,7 @@ constexpr wchar_t kOpenErrorMessage[] = L"\u65E0\u6CD5\u6253\u5F00\u8D44\u6E90\u
 constexpr wchar_t kStartupUpdateErrorMessage[] = L"\u65E0\u6CD5\u66F4\u65B0\u5F00\u673A\u81EA\u542F\u52A8\u8BBE\u7F6E\u3002";
 constexpr wchar_t kStartupRunKeyPath[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t kStartupRunValueName[] = L"TrayExplorer";
+constexpr wchar_t kSingleInstanceMutexName[] = L"Local\\TrayExplorerSingleInstance";
 constexpr UINT kTrayCallbackMessage = WM_APP + 1;
 constexpr UINT kTrayIconId = 1;
 constexpr UINT kMenuExitCommand = 2000;
@@ -28,6 +29,35 @@ UINT gTaskbarCreatedMessage = 0;
 HICON gTrayIcon = nullptr;
 bool gLaunchAtStartupEnabled = false;
 DWORD gLastOpenTick = 0;
+HANDLE gSingleInstanceMutex = nullptr;
+
+// 尝试占用单实例互斥体。返回 false 表示已有实例在运行，此时托盘图标已由那个实例提供。
+bool AcquireSingleInstanceMutex() {
+    gSingleInstanceMutex = CreateMutexW(nullptr, TRUE, kSingleInstanceMutexName);
+    if (gSingleInstanceMutex == nullptr) {
+        // 互斥体创建失败时不做拦截，避免程序完全无法启动。
+        return true;
+    }
+
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        // 没有拿到所有权，后面不负责释放。
+        CloseHandle(gSingleInstanceMutex);
+        gSingleInstanceMutex = nullptr;
+        return false;
+    }
+
+    return true;
+}
+
+void ReleaseSingleInstanceMutex() {
+    if (gSingleInstanceMutex == nullptr) {
+        return;
+    }
+
+    ReleaseMutex(gSingleInstanceMutex);
+    CloseHandle(gSingleInstanceMutex);
+    gSingleInstanceMutex = nullptr;
+}
 
 std::wstring GetStartupCommandValue() {
     wchar_t executablePath[MAX_PATH]{};
@@ -423,6 +453,12 @@ LRESULT CALLBACK WindowProcedure(HWND windowHandle, UINT message, WPARAM wParam,
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE instanceHandle, HINSTANCE, PWSTR, int) {
+    // 单实例检查放在最前面：已有实例在运行时直接退出，保证托盘里只有一个图标。
+    // 这不影响使用——托盘图标单击本来就是新开资源管理器窗口。
+    if (!AcquireSingleInstanceMutex()) {
+        return 0;
+    }
+
     const HRESULT comResult = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     gTaskbarCreatedMessage = RegisterWindowMessageW(L"TaskbarCreated");
 
@@ -437,6 +473,7 @@ int WINAPI wWinMain(HINSTANCE instanceHandle, HINSTANCE, PWSTR, int) {
         if (SUCCEEDED(comResult)) {
             CoUninitialize();
         }
+        ReleaseSingleInstanceMutex();
         return 1;
     }
 
@@ -458,6 +495,7 @@ int WINAPI wWinMain(HINSTANCE instanceHandle, HINSTANCE, PWSTR, int) {
         if (SUCCEEDED(comResult)) {
             CoUninitialize();
         }
+        ReleaseSingleInstanceMutex();
         return 1;
     }
 
@@ -470,6 +508,7 @@ int WINAPI wWinMain(HINSTANCE instanceHandle, HINSTANCE, PWSTR, int) {
     if (SUCCEEDED(comResult)) {
         CoUninitialize();
     }
+    ReleaseSingleInstanceMutex();
 
     return static_cast<int>(message.wParam);
 }

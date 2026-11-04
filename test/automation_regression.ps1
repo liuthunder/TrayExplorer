@@ -399,6 +399,26 @@ try {
     }
     Write-TestResult (Test-TrayIconRegistered -TrayWindow $script:trayWindow) 'tray icon registered'
 
+    # 单实例：再启动一个进程应立刻自行退出，进程数保持为 1，托盘图标仍只有一个。
+    Start-Process -FilePath $exePath | Out-Null
+    $singleInstanceKept = $false
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $instances = @(Get-Process -Name 'TrayExplorer' -ErrorAction SilentlyContinue)
+        if ($instances.Count -eq 1) {
+            $singleInstanceKept = $true
+            break
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    # 再多等一会儿，确认第二个进程不是慢启动而是真的退出了。
+    Start-Sleep -Milliseconds 500
+    $finalInstances = @(Get-Process -Name 'TrayExplorer' -ErrorAction SilentlyContinue)
+    $stillAlive = $null -ne (Get-Process -Id $script:process.Id -ErrorAction SilentlyContinue)
+    Write-TestResult `
+        ($singleInstanceKept -and $finalInstances.Count -eq 1 -and $stillAlive) `
+        'second launch exits and keeps a single tray icon'
+
     $existingWindows = [TrayExplorerTestNative]::FindVisibleWindowsByClass('CabinetWClass')
     $existingWindowIds = @($existingWindows | ForEach-Object { $_.ToInt64() })
 

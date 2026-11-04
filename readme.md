@@ -10,6 +10,12 @@ TrayExplorer 是一个 Windows 托盘小工具。程序启动后只显示一个�
   - 开机自启动（勾选/取消）
   - 退出
 
+## 单实例
+
+程序只允许运行一个实例，托盘里始终只有一个图标。重复双击 exe 时，后启动的进程会立刻自行退出，不影响已经运行的那个。
+
+注意：单实例限制只针对程序自身，不影响打开资源管理器——单击托盘图标每次都会新开一个资源管理器窗口。
+
 ## 运行方式
 
 如果你已经有编译好的 exe：
@@ -28,6 +34,12 @@ cmake -S . -B build -G "Visual Studio 18 2026" -A x64
 cmake --build build --config Release
 .\build\Release\TrayExplorer.exe
 ```
+
+> 如果编译时报 `MSB6001` 并提示 `HTTPS_PROXY` 关键字重复，是因为环境里同时存在 `HTTPS_PROXY` 和 `https_proxy` 两个变量。先清掉小写版本再编译即可：
+>
+> ```powershell
+> Remove-Item Env:https_proxy, Env:http_proxy, Env:all_proxy, Env:no_proxy -ErrorAction SilentlyContinue
+> ```
 
 也可以使用 VS 自带的 CMake：
 
