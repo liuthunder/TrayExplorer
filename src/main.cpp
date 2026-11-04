@@ -1,0 +1,475 @@
+#include <windows.h>
+#include <objbase.h>
+#include <shellapi.h>
+#include <shlobj.h>
+
+#include <string>
+
+namespace {
+
+constexpr wchar_t kWindowClassName[] = L"TrayExplorerWindowClass";
+constexpr wchar_t kWindowTitle[] = L"TrayExplorer";
+constexpr wchar_t kTrayTooltip[] = L"\u6258\u76D8\u8D44\u6E90\u7BA1\u7406\u5668";
+constexpr wchar_t kOpenMenuText[] = L"\u6253\u5F00\u8D44\u6E90\u7BA1\u7406\u5668(&O)";
+constexpr wchar_t kStartupMenuText[] = L"\u5F00\u673A\u81EA\u542F\u52A8(&S)";
+constexpr wchar_t kExitMenuText[] = L"\u9000\u51FA(&X)";
+constexpr wchar_t kOpenErrorMessage[] = L"\u65E0\u6CD5\u6253\u5F00\u8D44\u6E90\u7BA1\u7406\u5668\u3002";
+constexpr wchar_t kStartupUpdateErrorMessage[] = L"\u65E0\u6CD5\u66F4\u65B0\u5F00\u673A\u81EA\u542F\u52A8\u8BBE\u7F6E\u3002";
+constexpr wchar_t kStartupRunKeyPath[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr wchar_t kStartupRunValueName[] = L"TrayExplorer";
+constexpr UINT kTrayCallbackMessage = WM_APP + 1;
+constexpr UINT kTrayIconId = 1;
+constexpr UINT kMenuExitCommand = 2000;
+constexpr UINT kMenuStartupCommand = 2001;
+constexpr UINT kMenuOpenCommand = 2002;
+constexpr int kDesignIconSize = 16;
+
+UINT gTaskbarCreatedMessage = 0;
+HICON gTrayIcon = nullptr;
+bool gLaunchAtStartupEnabled = false;
+DWORD gLastOpenTick = 0;
+
+std::wstring GetStartupCommandValue() {
+    wchar_t executablePath[MAX_PATH]{};
+    const DWORD pathLength = GetModuleFileNameW(nullptr, executablePath, static_cast<DWORD>(std::size(executablePath)));
+    if (pathLength == 0 || pathLength >= std::size(executablePath)) {
+        return {};
+    }
+
+    std::wstring commandValue = L"\"";
+    commandValue += executablePath;
+    commandValue += L"\"";
+    return commandValue;
+}
+
+bool IsLaunchAtStartupEnabled() {
+    wchar_t valueData[1024]{};
+    DWORD valueSize = sizeof(valueData);
+    const LSTATUS status = RegGetValueW(
+        HKEY_CURRENT_USER,
+        kStartupRunKeyPath,
+        kStartupRunValueName,
+        RRF_RT_REG_SZ,
+        nullptr,
+        valueData,
+        &valueSize);
+
+    return status == ERROR_SUCCESS && valueData[0] != L'\0';
+}
+
+bool SetLaunchAtStartupEnabled(bool enabled) {
+    if (enabled) {
+        const std::wstring commandValue = GetStartupCommandValue();
+        if (commandValue.empty()) {
+            return false;
+        }
+
+        HKEY runKey = nullptr;
+        const LSTATUS createStatus = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            kStartupRunKeyPath,
+            0,
+            nullptr,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            nullptr,
+            &runKey,
+            nullptr);
+        if (createStatus != ERROR_SUCCESS) {
+            return false;
+        }
+
+        const LSTATUS setStatus = RegSetValueExW(
+            runKey,
+            kStartupRunValueName,
+            0,
+            REG_SZ,
+            reinterpret_cast<const BYTE*>(commandValue.c_str()),
+            static_cast<DWORD>((commandValue.size() + 1) * sizeof(wchar_t)));
+        RegCloseKey(runKey);
+        return setStatus == ERROR_SUCCESS;
+    }
+
+    HKEY runKey = nullptr;
+    const LSTATUS openStatus = RegOpenKeyExW(HKEY_CURRENT_USER, kStartupRunKeyPath, 0, KEY_SET_VALUE, &runKey);
+    if (openStatus == ERROR_FILE_NOT_FOUND) {
+        return true;
+    }
+    if (openStatus != ERROR_SUCCESS) {
+        return false;
+    }
+
+    const LSTATUS deleteStatus = RegDeleteValueW(runKey, kStartupRunValueName);
+    RegCloseKey(runKey);
+    return deleteStatus == ERROR_SUCCESS || deleteStatus == ERROR_FILE_NOT_FOUND;
+}
+
+void RefreshLaunchAtStartupState() {
+    gLaunchAtStartupEnabled = IsLaunchAtStartupEnabled();
+}
+
+bool ShouldSuppressDuplicateOpen() {
+    constexpr DWORD kDuplicateWindowMs = 300;
+    const DWORD currentTick = GetTickCount();
+    if (currentTick - gLastOpenTick <= kDuplicateWindowMs) {
+        return true;
+    }
+
+    gLastOpenTick = currentTick;
+    return false;
+}
+
+void OpenExplorer(HWND windowHandle) {
+    PWSTR profilePath = nullptr;
+    std::wstring folder;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Profile, 0, nullptr, &profilePath))) {
+        folder = profilePath;
+        CoTaskMemFree(profilePath);
+    }
+
+    if (folder.empty()) {
+        folder = L"C:\\";
+    }
+
+    std::wstring parameters = L"/n,\"";
+    parameters += folder;
+    parameters += L"\"";
+
+    const HINSTANCE result = ShellExecuteW(
+        windowHandle,
+        L"open",
+        L"explorer.exe",
+        parameters.c_str(),
+        nullptr,
+        SW_SHOWNORMAL);
+
+    if (reinterpret_cast<INT_PTR>(result) <= 32) {
+        MessageBoxW(windowHandle, kOpenErrorMessage, kWindowTitle, MB_OK | MB_ICONERROR);
+    }
+}
+
+int ScaleIconCoordinate(int value, int iconSize) {
+    return MulDiv(value, iconSize, kDesignIconSize);
+}
+
+void DrawFolderGlyph(HDC deviceContext, int iconSize) {
+    const int penWidth = iconSize >= 32 ? 2 : 1;
+    HPEN glyphPen = CreatePen(PS_SOLID, penWidth, RGB(255, 255, 255));
+    HBRUSH glyphBrush = CreateSolidBrush(RGB(255, 255, 255));
+    HGDIOBJ previousPen = SelectObject(deviceContext, glyphPen);
+    HGDIOBJ previousBrush = SelectObject(deviceContext, glyphBrush);
+
+    POINT folderPoints[] = {
+        {ScaleIconCoordinate(3, iconSize), ScaleIconCoordinate(5, iconSize)},
+        {ScaleIconCoordinate(7, iconSize), ScaleIconCoordinate(5, iconSize)},
+        {ScaleIconCoordinate(8, iconSize), ScaleIconCoordinate(6, iconSize)},
+        {ScaleIconCoordinate(13, iconSize), ScaleIconCoordinate(6, iconSize)},
+        {ScaleIconCoordinate(13, iconSize), ScaleIconCoordinate(12, iconSize)},
+        {ScaleIconCoordinate(3, iconSize), ScaleIconCoordinate(12, iconSize)},
+    };
+    Polygon(deviceContext, folderPoints, static_cast<int>(std::size(folderPoints)));
+
+    SelectObject(deviceContext, previousPen);
+    SelectObject(deviceContext, previousBrush);
+    DeleteObject(glyphPen);
+    DeleteObject(glyphBrush);
+
+    HPEN dividerPen = CreatePen(PS_SOLID, 1, RGB(0, 120, 215));
+    previousPen = SelectObject(deviceContext, dividerPen);
+    MoveToEx(deviceContext, ScaleIconCoordinate(4, iconSize), ScaleIconCoordinate(8, iconSize), nullptr);
+    LineTo(deviceContext, ScaleIconCoordinate(12, iconSize), ScaleIconCoordinate(8, iconSize));
+    SelectObject(deviceContext, previousPen);
+    DeleteObject(dividerPen);
+}
+
+HICON CreateTrayIcon() {
+    int iconSize = GetSystemMetrics(SM_CXSMICON);
+    if (iconSize < kDesignIconSize) {
+        iconSize = kDesignIconSize;
+    }
+
+    HDC screenDc = GetDC(nullptr);
+    if (screenDc == nullptr) {
+        return nullptr;
+    }
+
+    HDC colorDc = CreateCompatibleDC(screenDc);
+    HDC maskDc = CreateCompatibleDC(screenDc);
+    HBITMAP colorBitmap = CreateCompatibleBitmap(screenDc, iconSize, iconSize);
+    HBITMAP maskBitmap = CreateBitmap(iconSize, iconSize, 1, 1, nullptr);
+    if (colorDc == nullptr || maskDc == nullptr || colorBitmap == nullptr || maskBitmap == nullptr) {
+        if (colorBitmap != nullptr) {
+            DeleteObject(colorBitmap);
+        }
+        if (maskBitmap != nullptr) {
+            DeleteObject(maskBitmap);
+        }
+        if (colorDc != nullptr) {
+            DeleteDC(colorDc);
+        }
+        if (maskDc != nullptr) {
+            DeleteDC(maskDc);
+        }
+        ReleaseDC(nullptr, screenDc);
+        return nullptr;
+    }
+
+    HGDIOBJ previousColorBitmap = SelectObject(colorDc, colorBitmap);
+    HGDIOBJ previousMaskBitmap = SelectObject(maskDc, maskBitmap);
+
+    RECT iconBounds{0, 0, iconSize, iconSize};
+    FillRect(colorDc, &iconBounds, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+    PatBlt(maskDc, 0, 0, iconSize, iconSize, WHITENESS);
+
+    const int cornerRadius = ScaleIconCoordinate(6, iconSize);
+    HBRUSH tileBrush = CreateSolidBrush(RGB(0, 120, 215));
+    HPEN tilePen = CreatePen(PS_SOLID, 1, RGB(0, 90, 170));
+    HGDIOBJ previousTileBrush = SelectObject(colorDc, tileBrush);
+    HGDIOBJ previousTilePen = SelectObject(colorDc, tilePen);
+    RoundRect(colorDc, 0, 0, iconSize, iconSize, cornerRadius, cornerRadius);
+    SelectObject(colorDc, previousTileBrush);
+    SelectObject(colorDc, previousTilePen);
+    DeleteObject(tileBrush);
+    DeleteObject(tilePen);
+
+    HBRUSH maskBrush = CreateSolidBrush(RGB(0, 0, 0));
+    HPEN maskPen = CreatePen(PS_SOLID, 1, RGB(0, 0, 0));
+    HGDIOBJ previousMaskBrush = SelectObject(maskDc, maskBrush);
+    HGDIOBJ previousMaskPen = SelectObject(maskDc, maskPen);
+    RoundRect(maskDc, 0, 0, iconSize, iconSize, cornerRadius, cornerRadius);
+    SelectObject(maskDc, previousMaskBrush);
+    SelectObject(maskDc, previousMaskPen);
+    DeleteObject(maskBrush);
+    DeleteObject(maskPen);
+
+    DrawFolderGlyph(colorDc, iconSize);
+
+    ICONINFO iconInfo{};
+    iconInfo.fIcon = TRUE;
+    iconInfo.hbmColor = colorBitmap;
+    iconInfo.hbmMask = maskBitmap;
+    HICON iconHandle = CreateIconIndirect(&iconInfo);
+
+    SelectObject(colorDc, previousColorBitmap);
+    SelectObject(maskDc, previousMaskBitmap);
+    DeleteObject(colorBitmap);
+    DeleteObject(maskBitmap);
+    DeleteDC(colorDc);
+    DeleteDC(maskDc);
+    ReleaseDC(nullptr, screenDc);
+
+    return iconHandle;
+}
+
+bool UpdateTrayIcon(HWND windowHandle, DWORD message) {
+    NOTIFYICONDATAW notifyIcon{};
+    notifyIcon.cbSize = sizeof(notifyIcon);
+    notifyIcon.hWnd = windowHandle;
+    notifyIcon.uID = kTrayIconId;
+    notifyIcon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    notifyIcon.uCallbackMessage = kTrayCallbackMessage;
+    notifyIcon.hIcon = gTrayIcon != nullptr
+        ? gTrayIcon
+        : LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
+    lstrcpynW(notifyIcon.szTip, kTrayTooltip, static_cast<int>(std::size(notifyIcon.szTip)));
+
+    return Shell_NotifyIconW(message, &notifyIcon) == TRUE;
+}
+
+void AddTrayIcon(HWND windowHandle) {
+    UpdateTrayIcon(windowHandle, NIM_ADD);
+}
+
+void RemoveTrayIcon(HWND windowHandle) {
+    NOTIFYICONDATAW notifyIcon{};
+    notifyIcon.cbSize = sizeof(notifyIcon);
+    notifyIcon.hWnd = windowHandle;
+    notifyIcon.uID = kTrayIconId;
+    Shell_NotifyIconW(NIM_DELETE, &notifyIcon);
+}
+
+void ForceForegroundWindow(HWND windowHandle) {
+    const DWORD currentThreadId = GetCurrentThreadId();
+    HWND foregroundWindow = GetForegroundWindow();
+    const DWORD foregroundThreadId = foregroundWindow != nullptr
+        ? GetWindowThreadProcessId(foregroundWindow, nullptr)
+        : 0;
+    const bool attachInput = foregroundThreadId != 0 && foregroundThreadId != currentThreadId;
+
+    if (attachInput) {
+        AttachThreadInput(currentThreadId, foregroundThreadId, TRUE);
+    }
+
+    BringWindowToTop(windowHandle);
+    SetForegroundWindow(windowHandle);
+    SetActiveWindow(windowHandle);
+
+    if (attachInput) {
+        AttachThreadInput(currentThreadId, foregroundThreadId, FALSE);
+    }
+}
+
+void ShowContextMenu(HWND windowHandle, POINT cursorPosition) {
+    HMENU menu = CreatePopupMenu();
+    if (menu == nullptr) {
+        return;
+    }
+
+    RefreshLaunchAtStartupState();
+    AppendMenuW(menu, MF_STRING, kMenuOpenCommand, kOpenMenuText);
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(
+        menu,
+        MF_STRING | (gLaunchAtStartupEnabled ? MF_CHECKED : MF_UNCHECKED),
+        kMenuStartupCommand,
+        kStartupMenuText);
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kMenuExitCommand, kExitMenuText);
+    SetMenuDefaultItem(menu, kMenuOpenCommand, FALSE);
+
+    ForceForegroundWindow(windowHandle);
+    const UINT command = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+        cursorPosition.x,
+        cursorPosition.y,
+        0,
+        windowHandle,
+        nullptr);
+    DestroyMenu(menu);
+    PostMessageW(windowHandle, WM_NULL, 0, 0);
+
+    switch (command) {
+    case kMenuOpenCommand:
+        OpenExplorer(windowHandle);
+        return;
+
+    case kMenuStartupCommand: {
+        const bool targetState = !gLaunchAtStartupEnabled;
+        if (SetLaunchAtStartupEnabled(targetState)) {
+            gLaunchAtStartupEnabled = targetState;
+        } else {
+            RefreshLaunchAtStartupState();
+            MessageBoxW(windowHandle, kStartupUpdateErrorMessage, kWindowTitle, MB_OK | MB_ICONERROR);
+        }
+        return;
+    }
+
+    case kMenuExitCommand:
+        DestroyWindow(windowHandle);
+        return;
+
+    default:
+        return;
+    }
+}
+
+LRESULT CALLBACK WindowProcedure(HWND windowHandle, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == gTaskbarCreatedMessage) {
+        AddTrayIcon(windowHandle);
+        return 0;
+    }
+
+    switch (message) {
+    case WM_CREATE:
+        RefreshLaunchAtStartupState();
+        gTrayIcon = CreateTrayIcon();
+        AddTrayIcon(windowHandle);
+        return 0;
+
+    case kTrayCallbackMessage: {
+        const UINT trayId = static_cast<UINT>(wParam);
+        if (trayId != kTrayIconId) {
+            return 0;
+        }
+
+        switch (static_cast<UINT>(lParam)) {
+        case WM_LBUTTONUP:
+        case NIN_SELECT:
+        case NIN_KEYSELECT:
+            if (ShouldSuppressDuplicateOpen()) {
+                return 0;
+            }
+            OpenExplorer(windowHandle);
+            return 0;
+
+        case WM_RBUTTONUP:
+        case WM_CONTEXTMENU: {
+            POINT cursorPosition{};
+            GetCursorPos(&cursorPosition);
+            ShowContextMenu(windowHandle, cursorPosition);
+            return 0;
+        }
+
+        default:
+            return 0;
+        }
+    }
+
+    case WM_DESTROY:
+        RemoveTrayIcon(windowHandle);
+        if (gTrayIcon != nullptr) {
+            DestroyIcon(gTrayIcon);
+            gTrayIcon = nullptr;
+        }
+        PostQuitMessage(0);
+        return 0;
+
+    default:
+        return DefWindowProcW(windowHandle, message, wParam, lParam);
+    }
+}
+
+}  // namespace
+
+int WINAPI wWinMain(HINSTANCE instanceHandle, HINSTANCE, PWSTR, int) {
+    const HRESULT comResult = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    gTaskbarCreatedMessage = RegisterWindowMessageW(L"TaskbarCreated");
+
+    WNDCLASSEXW windowClass{};
+    windowClass.cbSize = sizeof(windowClass);
+    windowClass.lpfnWndProc = WindowProcedure;
+    windowClass.hInstance = instanceHandle;
+    windowClass.lpszClassName = kWindowClassName;
+    windowClass.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+
+    if (RegisterClassExW(&windowClass) == 0) {
+        if (SUCCEEDED(comResult)) {
+            CoUninitialize();
+        }
+        return 1;
+    }
+
+    HWND windowHandle = CreateWindowExW(
+        0,
+        kWindowClassName,
+        kWindowTitle,
+        WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        nullptr,
+        nullptr,
+        instanceHandle,
+        nullptr);
+
+    if (windowHandle == nullptr) {
+        if (SUCCEEDED(comResult)) {
+            CoUninitialize();
+        }
+        return 1;
+    }
+
+    MSG message{};
+    while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+
+    if (SUCCEEDED(comResult)) {
+        CoUninitialize();
+    }
+
+    return static_cast<int>(message.wParam);
+}
