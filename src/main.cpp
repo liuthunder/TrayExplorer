@@ -182,34 +182,37 @@ int ScaleIconCoordinate(int value, int iconSize) {
     return MulDiv(value, iconSize, kDesignIconSize);
 }
 
-void DrawFolderGlyph(HDC deviceContext, int iconSize) {
-    const int penWidth = iconSize >= 32 ? 2 : 1;
-    HPEN glyphPen = CreatePen(PS_SOLID, penWidth, RGB(255, 255, 255));
-    HBRUSH glyphBrush = CreateSolidBrush(RGB(255, 255, 255));
-    HGDIOBJ previousPen = SelectObject(deviceContext, glyphPen);
-    HGDIOBJ previousBrush = SelectObject(deviceContext, glyphBrush);
-
+void DrawFolderGlyph(HDC colorDc, HDC maskDc, int iconSize) {
     POINT folderPoints[] = {
-        {ScaleIconCoordinate(3, iconSize), ScaleIconCoordinate(5, iconSize)},
+        {ScaleIconCoordinate(1, iconSize), ScaleIconCoordinate(4, iconSize)},
+        {ScaleIconCoordinate(6, iconSize), ScaleIconCoordinate(4, iconSize)},
         {ScaleIconCoordinate(7, iconSize), ScaleIconCoordinate(5, iconSize)},
-        {ScaleIconCoordinate(8, iconSize), ScaleIconCoordinate(6, iconSize)},
-        {ScaleIconCoordinate(13, iconSize), ScaleIconCoordinate(6, iconSize)},
-        {ScaleIconCoordinate(13, iconSize), ScaleIconCoordinate(12, iconSize)},
-        {ScaleIconCoordinate(3, iconSize), ScaleIconCoordinate(12, iconSize)},
+        {ScaleIconCoordinate(15, iconSize), ScaleIconCoordinate(5, iconSize)},
+        {ScaleIconCoordinate(15, iconSize), ScaleIconCoordinate(13, iconSize)},
+        {ScaleIconCoordinate(1, iconSize), ScaleIconCoordinate(13, iconSize)},
     };
-    Polygon(deviceContext, folderPoints, static_cast<int>(std::size(folderPoints)));
+    const int pointCount = static_cast<int>(std::size(folderPoints));
+    const int penWidth = iconSize >= 32 ? 2 : 1;
 
-    SelectObject(deviceContext, previousPen);
-    SelectObject(deviceContext, previousBrush);
-    DeleteObject(glyphPen);
-    DeleteObject(glyphBrush);
+    HPEN folderPen = CreatePen(PS_SOLID, penWidth, RGB(196, 143, 0));
+    HBRUSH folderBrush = CreateSolidBrush(RGB(255, 192, 0));
+    HGDIOBJ previousPen = SelectObject(colorDc, folderPen);
+    HGDIOBJ previousBrush = SelectObject(colorDc, folderBrush);
+    Polygon(colorDc, folderPoints, pointCount);
+    SelectObject(colorDc, previousPen);
+    SelectObject(colorDc, previousBrush);
+    DeleteObject(folderPen);
+    DeleteObject(folderBrush);
 
-    HPEN dividerPen = CreatePen(PS_SOLID, 1, RGB(0, 120, 215));
-    previousPen = SelectObject(deviceContext, dividerPen);
-    MoveToEx(deviceContext, ScaleIconCoordinate(4, iconSize), ScaleIconCoordinate(8, iconSize), nullptr);
-    LineTo(deviceContext, ScaleIconCoordinate(12, iconSize), ScaleIconCoordinate(8, iconSize));
-    SelectObject(deviceContext, previousPen);
-    DeleteObject(dividerPen);
+    HPEN maskPen = CreatePen(PS_SOLID, penWidth, RGB(0, 0, 0));
+    HBRUSH maskBrush = CreateSolidBrush(RGB(0, 0, 0));
+    previousPen = SelectObject(maskDc, maskPen);
+    previousBrush = SelectObject(maskDc, maskBrush);
+    Polygon(maskDc, folderPoints, pointCount);
+    SelectObject(maskDc, previousPen);
+    SelectObject(maskDc, previousBrush);
+    DeleteObject(maskPen);
+    DeleteObject(maskBrush);
 }
 
 HICON CreateTrayIcon() {
@@ -248,31 +251,10 @@ HICON CreateTrayIcon() {
     HGDIOBJ previousMaskBitmap = SelectObject(maskDc, maskBitmap);
 
     RECT iconBounds{0, 0, iconSize, iconSize};
-    FillRect(colorDc, &iconBounds, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+    FillRect(colorDc, &iconBounds, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
     PatBlt(maskDc, 0, 0, iconSize, iconSize, WHITENESS);
 
-    const int cornerRadius = ScaleIconCoordinate(6, iconSize);
-    HBRUSH tileBrush = CreateSolidBrush(RGB(0, 120, 215));
-    HPEN tilePen = CreatePen(PS_SOLID, 1, RGB(0, 90, 170));
-    HGDIOBJ previousTileBrush = SelectObject(colorDc, tileBrush);
-    HGDIOBJ previousTilePen = SelectObject(colorDc, tilePen);
-    RoundRect(colorDc, 0, 0, iconSize, iconSize, cornerRadius, cornerRadius);
-    SelectObject(colorDc, previousTileBrush);
-    SelectObject(colorDc, previousTilePen);
-    DeleteObject(tileBrush);
-    DeleteObject(tilePen);
-
-    HBRUSH maskBrush = CreateSolidBrush(RGB(0, 0, 0));
-    HPEN maskPen = CreatePen(PS_SOLID, 1, RGB(0, 0, 0));
-    HGDIOBJ previousMaskBrush = SelectObject(maskDc, maskBrush);
-    HGDIOBJ previousMaskPen = SelectObject(maskDc, maskPen);
-    RoundRect(maskDc, 0, 0, iconSize, iconSize, cornerRadius, cornerRadius);
-    SelectObject(maskDc, previousMaskBrush);
-    SelectObject(maskDc, previousMaskPen);
-    DeleteObject(maskBrush);
-    DeleteObject(maskPen);
-
-    DrawFolderGlyph(colorDc, iconSize);
+    DrawFolderGlyph(colorDc, maskDc, iconSize);
 
     ICONINFO iconInfo{};
     iconInfo.fIcon = TRUE;
