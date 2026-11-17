@@ -2,18 +2,13 @@
 #include <objbase.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <gdiplus.h>
 
+#include <algorithm>
+#include <iterator>
 #include <string>
-#include <vector>
 
 namespace {
-
-struct IconPixel {
-    BYTE blue;
-    BYTE green;
-    BYTE red;
-    BYTE alpha;
-};
 
 constexpr wchar_t kWindowClassName[] = L"TrayExplorerWindowClass";
 constexpr wchar_t kWindowTitle[] = L"TrayExplorer";
@@ -34,6 +29,7 @@ constexpr UINT kMenuOpenCommand = 2002;
 constexpr int kDesignIconSize = 16;
 
 UINT gTaskbarCreatedMessage = 0;
+ULONG_PTR gGdiplusToken = 0;
 HICON gTrayIcon = nullptr;
 bool gLaunchAtStartupEnabled = false;
 DWORD gLastOpenTick = 0;
@@ -190,8 +186,15 @@ int ScaleIconCoordinate(int value, int iconSize) {
     return MulDiv(value, iconSize, kDesignIconSize);
 }
 
-void DrawFolderGlyph(HDC colorDc, HDC maskDc, int iconSize) {
-    POINT folderPoints[] = {
+HICON CreateTrayIcon() {
+    const int iconSize = std::max(GetSystemMetrics(SM_CXSMICON), kDesignIconSize);
+
+    Gdiplus::Bitmap bitmap(iconSize, iconSize, PixelFormat32bppARGB);
+    Gdiplus::Graphics graphics(&bitmap);
+    graphics.Clear(Gdiplus::Color(0, 0, 0, 0));
+    graphics.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+
+    Gdiplus::Point folderPoints[] = {
         {ScaleIconCoordinate(1, iconSize), ScaleIconCoordinate(4, iconSize)},
         {ScaleIconCoordinate(6, iconSize), ScaleIconCoordinate(4, iconSize)},
         {ScaleIconCoordinate(7, iconSize), ScaleIconCoordinate(5, iconSize)},
@@ -199,122 +202,18 @@ void DrawFolderGlyph(HDC colorDc, HDC maskDc, int iconSize) {
         {ScaleIconCoordinate(15, iconSize), ScaleIconCoordinate(13, iconSize)},
         {ScaleIconCoordinate(1, iconSize), ScaleIconCoordinate(13, iconSize)},
     };
-    const int pointCount = static_cast<int>(std::size(folderPoints));
-    const int penWidth = iconSize >= 32 ? 2 : 1;
+    Gdiplus::GraphicsPath folderPath;
+    folderPath.AddPolygon(folderPoints, static_cast<int>(std::size(folderPoints)));
 
-    HPEN folderPen = CreatePen(PS_SOLID, penWidth, RGB(196, 143, 0));
-    HBRUSH folderBrush = CreateSolidBrush(RGB(255, 192, 0));
-    HGDIOBJ previousPen = SelectObject(colorDc, folderPen);
-    HGDIOBJ previousBrush = SelectObject(colorDc, folderBrush);
-    Polygon(colorDc, folderPoints, pointCount);
-    SelectObject(colorDc, previousPen);
-    SelectObject(colorDc, previousBrush);
-    DeleteObject(folderPen);
-    DeleteObject(folderBrush);
+    Gdiplus::SolidBrush folderBrush(Gdiplus::Color(255, 255, 192, 0));
+    Gdiplus::Pen folderPen(
+        Gdiplus::Color(255, 196, 143, 0),
+        static_cast<Gdiplus::REAL>(iconSize) / kDesignIconSize);
+    graphics.FillPath(&folderBrush, &folderPath);
+    graphics.DrawPath(&folderPen, &folderPath);
 
-    HPEN maskPen = CreatePen(PS_SOLID, penWidth, RGB(0, 0, 0));
-    HBRUSH maskBrush = CreateSolidBrush(RGB(0, 0, 0));
-    previousPen = SelectObject(maskDc, maskPen);
-    previousBrush = SelectObject(maskDc, maskBrush);
-    Polygon(maskDc, folderPoints, pointCount);
-    SelectObject(maskDc, previousPen);
-    SelectObject(maskDc, previousBrush);
-    DeleteObject(maskPen);
-    DeleteObject(maskBrush);
-}
-
-HICON CreateTrayIcon() {
-    int iconSize = GetSystemMetrics(SM_CXSMICON);
-    if (iconSize < kDesignIconSize) {
-        iconSize = kDesignIconSize;
-    }
-
-    HDC screenDc = GetDC(nullptr);
-    if (screenDc == nullptr) {
-        return nullptr;
-    }
-
-    HDC colorDc = CreateCompatibleDC(screenDc);
-    HDC maskDc = CreateCompatibleDC(screenDc);
-
-    BITMAPV5HEADER colorHeader{};
-    colorHeader.bV5Size = sizeof(colorHeader);
-    colorHeader.bV5Width = iconSize;
-    colorHeader.bV5Height = -iconSize;
-    colorHeader.bV5Planes = 1;
-    colorHeader.bV5BitCount = 32;
-    colorHeader.bV5Compression = BI_BITFIELDS;
-    colorHeader.bV5RedMask = 0x00FF0000;
-    colorHeader.bV5GreenMask = 0x0000FF00;
-    colorHeader.bV5BlueMask = 0x000000FF;
-    colorHeader.bV5AlphaMask = 0xFF000000;
-
-    void* colorBits = nullptr;
-    HBITMAP colorBitmap = CreateDIBSection(
-        screenDc,
-        reinterpret_cast<BITMAPINFO*>(&colorHeader),
-        DIB_RGB_COLORS,
-        &colorBits,
-        nullptr,
-        0);
-    HBITMAP maskBitmap = CreateBitmap(iconSize, iconSize, 1, 1, nullptr);
-    if (colorDc == nullptr || maskDc == nullptr || colorBitmap == nullptr || maskBitmap == nullptr || colorBits == nullptr) {
-        if (colorBitmap != nullptr) {
-            DeleteObject(colorBitmap);
-        }
-        if (maskBitmap != nullptr) {
-            DeleteObject(maskBitmap);
-        }
-        if (colorDc != nullptr) {
-            DeleteDC(colorDc);
-        }
-        if (maskDc != nullptr) {
-            DeleteDC(maskDc);
-        }
-        ReleaseDC(nullptr, screenDc);
-        return nullptr;
-    }
-
-    HGDIOBJ previousColorBitmap = SelectObject(colorDc, colorBitmap);
-    HGDIOBJ previousMaskBitmap = SelectObject(maskDc, maskBitmap);
-
-    RECT iconBounds{0, 0, iconSize, iconSize};
-    FillRect(colorDc, &iconBounds, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-    PatBlt(maskDc, 0, 0, iconSize, iconSize, WHITENESS);
-
-    DrawFolderGlyph(colorDc, maskDc, iconSize);
-    GdiFlush();
-
-    const int maskStride = ((iconSize + 31) / 32) * 4;
-    std::vector<BYTE> maskBits(static_cast<size_t>(maskStride) * iconSize, 0);
-    GetBitmapBits(maskBitmap, static_cast<LONG>(maskBits.size()), maskBits.data());
-
-    auto* pixels = static_cast<IconPixel*>(colorBits);
-    for (int y = 0; y < iconSize; ++y) {
-        for (int x = 0; x < iconSize; ++x) {
-            const BYTE maskByte = maskBits[static_cast<size_t>(y) * maskStride + x / 8];
-            const bool transparent = (maskByte & (0x80 >> (x % 8))) != 0;
-            pixels[static_cast<size_t>(y) * iconSize + x].alpha = transparent ? 0 : 255;
-        }
-    }
-
-    PatBlt(maskDc, 0, 0, iconSize, iconSize, BLACKNESS);
-    GdiFlush();
-
-    ICONINFO iconInfo{};
-    iconInfo.fIcon = TRUE;
-    iconInfo.hbmColor = colorBitmap;
-    iconInfo.hbmMask = maskBitmap;
-    HICON iconHandle = CreateIconIndirect(&iconInfo);
-
-    SelectObject(colorDc, previousColorBitmap);
-    SelectObject(maskDc, previousMaskBitmap);
-    DeleteObject(colorBitmap);
-    DeleteObject(maskBitmap);
-    DeleteDC(colorDc);
-    DeleteDC(maskDc);
-    ReleaseDC(nullptr, screenDc);
-
+    HICON iconHandle = nullptr;
+    bitmap.GetHICON(&iconHandle);
     return iconHandle;
 }
 
@@ -487,6 +386,8 @@ int WINAPI wWinMain(HINSTANCE instanceHandle, HINSTANCE, PWSTR, int) {
     }
 
     const HRESULT comResult = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    Gdiplus::GdiplusStartupInput gdiplusStartupInput;
+    GdiplusStartup(&gGdiplusToken, &gdiplusStartupInput, nullptr);
     gTaskbarCreatedMessage = RegisterWindowMessageW(L"TaskbarCreated");
 
     WNDCLASSEXW windowClass{};
@@ -497,6 +398,7 @@ int WINAPI wWinMain(HINSTANCE instanceHandle, HINSTANCE, PWSTR, int) {
     windowClass.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
 
     if (RegisterClassExW(&windowClass) == 0) {
+        Gdiplus::GdiplusShutdown(gGdiplusToken);
         if (SUCCEEDED(comResult)) {
             CoUninitialize();
         }
@@ -519,6 +421,7 @@ int WINAPI wWinMain(HINSTANCE instanceHandle, HINSTANCE, PWSTR, int) {
         nullptr);
 
     if (windowHandle == nullptr) {
+        Gdiplus::GdiplusShutdown(gGdiplusToken);
         if (SUCCEEDED(comResult)) {
             CoUninitialize();
         }
@@ -532,6 +435,7 @@ int WINAPI wWinMain(HINSTANCE instanceHandle, HINSTANCE, PWSTR, int) {
         DispatchMessageW(&message);
     }
 
+    Gdiplus::GdiplusShutdown(gGdiplusToken);
     if (SUCCEEDED(comResult)) {
         CoUninitialize();
     }

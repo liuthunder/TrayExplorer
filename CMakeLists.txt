@@ -27,6 +27,7 @@ target_link_libraries(TrayExplorer PRIVATE
     ole32
     uuid
     advapi32
+    gdiplus
 )
 
 add_custom_command(TARGET TrayExplorer POST_BUILD
