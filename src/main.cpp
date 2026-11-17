@@ -4,8 +4,16 @@
 #include <shlobj.h>
 
 #include <string>
+#include <vector>
 
 namespace {
+
+struct IconPixel {
+    BYTE blue;
+    BYTE green;
+    BYTE red;
+    BYTE alpha;
+};
 
 constexpr wchar_t kWindowClassName[] = L"TrayExplorerWindowClass";
 constexpr wchar_t kWindowTitle[] = L"TrayExplorer";
@@ -228,9 +236,29 @@ HICON CreateTrayIcon() {
 
     HDC colorDc = CreateCompatibleDC(screenDc);
     HDC maskDc = CreateCompatibleDC(screenDc);
-    HBITMAP colorBitmap = CreateCompatibleBitmap(screenDc, iconSize, iconSize);
+
+    BITMAPV5HEADER colorHeader{};
+    colorHeader.bV5Size = sizeof(colorHeader);
+    colorHeader.bV5Width = iconSize;
+    colorHeader.bV5Height = -iconSize;
+    colorHeader.bV5Planes = 1;
+    colorHeader.bV5BitCount = 32;
+    colorHeader.bV5Compression = BI_BITFIELDS;
+    colorHeader.bV5RedMask = 0x00FF0000;
+    colorHeader.bV5GreenMask = 0x0000FF00;
+    colorHeader.bV5BlueMask = 0x000000FF;
+    colorHeader.bV5AlphaMask = 0xFF000000;
+
+    void* colorBits = nullptr;
+    HBITMAP colorBitmap = CreateDIBSection(
+        screenDc,
+        reinterpret_cast<BITMAPINFO*>(&colorHeader),
+        DIB_RGB_COLORS,
+        &colorBits,
+        nullptr,
+        0);
     HBITMAP maskBitmap = CreateBitmap(iconSize, iconSize, 1, 1, nullptr);
-    if (colorDc == nullptr || maskDc == nullptr || colorBitmap == nullptr || maskBitmap == nullptr) {
+    if (colorDc == nullptr || maskDc == nullptr || colorBitmap == nullptr || maskBitmap == nullptr || colorBits == nullptr) {
         if (colorBitmap != nullptr) {
             DeleteObject(colorBitmap);
         }
@@ -255,6 +283,23 @@ HICON CreateTrayIcon() {
     PatBlt(maskDc, 0, 0, iconSize, iconSize, WHITENESS);
 
     DrawFolderGlyph(colorDc, maskDc, iconSize);
+    GdiFlush();
+
+    const int maskStride = ((iconSize + 31) / 32) * 4;
+    std::vector<BYTE> maskBits(static_cast<size_t>(maskStride) * iconSize, 0);
+    GetBitmapBits(maskBitmap, static_cast<LONG>(maskBits.size()), maskBits.data());
+
+    auto* pixels = static_cast<IconPixel*>(colorBits);
+    for (int y = 0; y < iconSize; ++y) {
+        for (int x = 0; x < iconSize; ++x) {
+            const BYTE maskByte = maskBits[static_cast<size_t>(y) * maskStride + x / 8];
+            const bool transparent = (maskByte & (0x80 >> (x % 8))) != 0;
+            pixels[static_cast<size_t>(y) * iconSize + x].alpha = transparent ? 0 : 255;
+        }
+    }
+
+    PatBlt(maskDc, 0, 0, iconSize, iconSize, BLACKNESS);
+    GdiFlush();
 
     ICONINFO iconInfo{};
     iconInfo.fIcon = TRUE;
